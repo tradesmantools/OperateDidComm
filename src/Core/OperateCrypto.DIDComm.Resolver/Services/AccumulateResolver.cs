@@ -42,13 +42,34 @@ public class AccumulateResolver : IDIDResolver
         try
         {
             var response = await _httpClient.GetAsync(apiUrl);
-            response.EnsureSuccessStatusCode();
 
+            // The Accumulate gateway signals "DID not found" IN-BAND: HTTP 200 with a body of
+            // {"errored":true,"message":"..."} rather than a 404. So EnsureSuccessStatusCode()
+            // alone is not a reliable success signal -- read the body first, then decide.
             var content = await response.Content.ReadAsStringAsync();
+
+            if (!response.IsSuccessStatusCode)
+                throw new InvalidOperationException(
+                    $"Resolver returned {(int)response.StatusCode} for {did}: {content}");
+
+            // 1. In-band error envelope?
+            var error = TryDeserialize<ResolverError>(content);
+            if (error?.Errored == true)
+                throw new DidNotFoundException(did, error.Message);
+
+            // 2. A real document? The error body ALSO deserializes into a DIDDocument with
+            //    all-default fields, so a null check is not enough -- require the
+            //    W3C-mandatory `id` to be present.
             var didDocument = JsonSerializer.Deserialize<DIDDocument>(content, _jsonOptions);
 
-            if (didDocument == null)
-                throw new InvalidOperationException($"Failed to deserialize DID Document for {did}");
+            if (didDocument is null || string.IsNullOrEmpty(didDocument.Id))
+                throw new DidNotFoundException(did, "response contained no DID document body");
+
+            // 3. Per W3C DID Core, the retrieved document's `id` MUST match the DID resolved;
+            //    reject a document returned for a different DID.
+            if (!string.Equals(didDocument.Id, did, StringComparison.OrdinalIgnoreCase))
+                throw new DidNotFoundException(did,
+                    $"resolved document id '{didDocument.Id}' does not match the requested DID");
 
             return didDocument;
         }
@@ -56,6 +77,14 @@ public class AccumulateResolver : IDIDResolver
         {
             throw new InvalidOperationException($"Failed to resolve DID {did}: {ex.Message}", ex);
         }
+    }
+
+    // Tolerant deserialize: returns default(T) instead of throwing when the body does not
+    // match T (e.g. probing a real DID document body as a ResolverError envelope).
+    private T? TryDeserialize<T>(string json)
+    {
+        try { return JsonSerializer.Deserialize<T>(json, _jsonOptions); }
+        catch (JsonException) { return default; }
     }
 
     public string? GetServiceEndpoint(DIDDocument doc, string serviceType)
